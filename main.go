@@ -205,10 +205,11 @@ func run() int {
 		w.Write([]byte("Healthy"))
 	})
 	http.HandleFunc(path.Join(*routePrefix, "/probe"), func(w http.ResponseWriter, r *http.Request) {
-		sc.Lock()
-		conf := sc.C
-		sc.Unlock()
-		prober.Handler(w, r, conf, logger, rh, *timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig)
+		// Hold the snapshot for the whole request: a concurrent reload
+		// publishes a new snapshot but cannot change this one, so the probe
+		// runs against the configuration that was current when it started.
+		snapshot := sc.GetSnapshot()
+		prober.Handler(w, r, snapshot.Config, logger, rh, *timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig)
 	})
 	http.HandleFunc(*routePrefix, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -278,9 +279,7 @@ func run() int {
 	})
 
 	http.HandleFunc(path.Join(*routePrefix, "/config"), func(w http.ResponseWriter, _ *http.Request) {
-		sc.RLock()
-		c, err := yaml.Marshal(sc.C)
-		sc.RUnlock()
+		c, err := yaml.Marshal(sc.GetConfig())
 		if err != nil {
 			logger.Warn("Error marshalling configuration", "err", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)

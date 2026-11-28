@@ -19,16 +19,23 @@ import (
 	"os"
 )
 
-func GenerateChecksum(yamlFilePath string) (string, error) {
+// checksumContent returns the hex-encoded SHA-256 checksum of the given
+// configuration content.
+func checksumContent(yamlContent []byte) (string, error) {
 	hash := sha256.New()
+	if _, err := hash.Write(yamlContent); err != nil {
+		return "", fmt.Errorf("error hashing YAML content: %w", err)
+	}
+
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// GenerateChecksum returns the hex-encoded SHA-256 checksum of the file at
+// yamlFilePath.
+func GenerateChecksum(yamlFilePath string) (string, error) {
 	yamlContent, err := os.ReadFile(yamlFilePath)
 	if err != nil {
 		return "", fmt.Errorf("error reading YAML file: %w", err)
 	}
-	_, err = hash.Write(yamlContent)
-	if err != nil {
-		return "", fmt.Errorf("error writing YAML file to hash: %w", err)
-	}
-
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return checksumContent(yamlContent)
 }

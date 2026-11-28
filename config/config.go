@@ -14,6 +14,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -95,9 +96,30 @@ type Config struct {
 	Modules map[string]Module `yaml:"modules" json:"modules"`
 }
 
+// Snapshot is an immutable, point-in-time view of the loaded configuration.
+// A probe holds the snapshot it started with for its entire lifetime, so a
+// configuration reload never changes the configuration observed by a probe
+// that is already running.
+type Snapshot struct {
+	// Version is incremented every time a new, distinct configuration is
+	// published. Reloading identical content does not increment it.
+	Version uint64
+	// Checksum is the SHA-256 checksum of the raw YAML content the snapshot
+	// was built from.
+	Checksum string
+	// Config is the fully parsed and validated configuration. It must not be
+	// modified after the snapshot is published.
+	Config *Config
+}
+
 type SafeConfig struct {
 	sync.RWMutex
+	// C is the currently published configuration. It is retained for
+	// backwards compatibility; new code should use GetConfig or GetSnapshot
+	// instead. It is only ever replaced atomically with a fully parsed
+	// configuration, so it never points at a partially parsed one.
 	C                   *Config
+	snapshot            *Snapshot
 	configReloadSuccess prometheus.Gauge
 	configReloadSeconds prometheus.Gauge
 	configChecksum      string
@@ -115,26 +137,54 @@ func NewSafeConfig(reg prometheus.Registerer) *SafeConfig {
 		Name:      "config_last_reload_success_timestamp_seconds",
 		Help:      "Timestamp of the last successful configuration reload.",
 	})
-	return &SafeConfig{C: &Config{}, configReloadSuccess: configReloadSuccess, configReloadSeconds: configReloadSeconds}
+	initial := &Config{Modules: map[string]Module{}}
+	return &SafeConfig{
+		C:                   initial,
+		snapshot:            &Snapshot{Config: initial},
+		configReloadSuccess: configReloadSuccess,
+		configReloadSeconds: configReloadSeconds,
+	}
 }
 
-func (sc *SafeConfig) ReloadConfig(confFile string, logger *slog.Logger) (err error) {
-	c := &Config{}
-	defer func() {
-		if err != nil {
-			sc.configReloadSuccess.Set(0)
-		} else {
-			sc.configReloadSuccess.Set(1)
-			sc.configReloadSeconds.SetToCurrentTime()
-		}
-	}()
+// GetSnapshot returns the immutable configuration snapshot currently in
+// effect. The returned snapshot stays valid, and its configuration remains
+// usable, for as long as callers hold it, including across later reloads.
+func (sc *SafeConfig) GetSnapshot() *Snapshot {
+	sc.RLock()
+	defer sc.RUnlock()
+	return sc.snapshot
+}
 
-	var currentConfigChecksum string
-	currentConfigChecksum, err = GenerateChecksum(confFile)
+// GetConfig returns the configuration currently in effect. It is a
+// convenience wrapper around GetSnapshot for callers that do not need the
+// snapshot metadata. The returned configuration must not be modified.
+func (sc *SafeConfig) GetConfig() *Config {
+	return sc.GetSnapshot().Config
+}
+
+// ReloadConfig fully parses and validates the configuration file before
+// publishing it. On any error the currently published snapshot, including its
+// version and the reload metrics, is left untouched and the error is
+// returned. Reloading byte-identical content is a no-op that does not create
+// a new snapshot or increment the version.
+func (sc *SafeConfig) ReloadConfig(confFile string, logger *slog.Logger) (err error) {
+	// Read the whole file first. A read failure (for example because the
+	// configuration directory is temporarily unreadable) must not disturb
+	// the running snapshot or the reload metrics in any way.
+	yamlContent, err := os.ReadFile(confFile)
 	if err != nil {
-		return fmt.Errorf("failed to generate initial checksum for configuration file: %s", err)
+		return fmt.Errorf("error reading config file %q: %w", confFile, err)
 	}
-	if currentConfigChecksum == sc.configChecksum {
+
+	checksum, err := checksumContent(yamlContent)
+	if err != nil {
+		return fmt.Errorf("failed to generate checksum for configuration file %q: %w", confFile, err)
+	}
+
+	sc.RLock()
+	currentChecksum := sc.configChecksum
+	sc.RUnlock()
+	if checksum == currentChecksum {
 		if logger != nil {
 			logger.Info("Configuration checksum check passed. No changes detected.")
 		}
@@ -144,16 +194,15 @@ func (sc *SafeConfig) ReloadConfig(confFile string, logger *slog.Logger) (err er
 		logger.Info("Configuration file change detected, reloading the configuration.")
 	}
 
-	yamlReader, err := os.Open(confFile)
-	if err != nil {
-		return fmt.Errorf("error reading config file: %s", err)
-	}
-	defer yamlReader.Close()
-	decoder := yaml.NewDecoder(yamlReader)
+	// Parse and validate the new configuration into a fresh object while the
+	// published snapshot keeps serving probes. Nothing visible changes until
+	// the whole configuration has been accepted.
+	c := &Config{}
+	decoder := yaml.NewDecoder(bytes.NewReader(yamlContent))
 	decoder.KnownFields(true)
-
 	if err = decoder.Decode(c); err != nil {
-		return fmt.Errorf("error parsing config file: %s", err)
+		sc.configReloadSuccess.Set(0)
+		return fmt.Errorf("error parsing config file: %w", err)
 	}
 
 	for name, module := range c.Modules {
@@ -172,10 +221,27 @@ func (sc *SafeConfig) ReloadConfig(confFile string, logger *slog.Logger) (err er
 		}
 	}
 
+	// Everything has been accepted: publish the new snapshot atomically.
+	// Probes already in flight keep holding the previous snapshot; new probes
+	// observe only this one.
 	sc.Lock()
+	if checksum == sc.configChecksum {
+		// Another reload published this exact content first; nothing to do.
+		sc.Unlock()
+		return nil
+	}
+	newSnapshot := &Snapshot{
+		Version:  sc.snapshot.Version + 1,
+		Checksum: checksum,
+		Config:   c,
+	}
+	sc.snapshot = newSnapshot
 	sc.C = c
-	sc.configChecksum = currentConfigChecksum
+	sc.configChecksum = checksum
 	sc.Unlock()
+
+	sc.configReloadSuccess.Set(1)
+	sc.configReloadSeconds.SetToCurrentTime()
 
 	return nil
 }
