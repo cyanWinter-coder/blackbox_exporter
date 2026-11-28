@@ -113,6 +113,55 @@ func TestCostructHeadersFromConfig(t *testing.T) {
 	}
 }
 
+func TestProbeWebsocketLegacyProtocolNegotiation(t *testing.T) {
+	// A server answering the upgrade request with a plain HTTP response
+	// triggers a legacy protocol negotiation: the probe must fail, keep
+	// the connection_upgraded gauge at its last committed (zero) state and
+	// still publish the HTTP status code it saw.
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s.Close()
+	url := strings.Replace(s.URL, "http://", "ws://", 1)
+
+	registry := prometheus.NewRegistry()
+	module := config.Module{
+		Websocket: config.WebsocketProbe{
+			IPProtocolFallback: true,
+		},
+	}
+
+	if success := ProbeWebsocket(context.Background(), url, module, registry, promslog.NewNopLogger()); success {
+		t.Fatal("Expected probe to fail on legacy protocol negotiation")
+	}
+
+	mf, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Failed to gather metrics: %v", err)
+	}
+
+	checkRegistryResults(map[string]float64{
+		"probe_websocket_status_code":         200,
+		"probe_websocket_connection_upgraded": 0,
+	}, mf, t)
+}
+
+func TestProbeWebsocketCanceledBeforeDial(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	module := config.Module{
+		Websocket: config.WebsocketProbe{
+			IPProtocolFallback: true,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if success := ProbeWebsocket(ctx, "ws://localhost:1/", module, registry, promslog.NewNopLogger()); success {
+		t.Fatal("Expected probe to fail when canceled before dial")
+	}
+}
+
 func TestProbeWebsocket(t *testing.T) {
 	regexp1, err := config.NewRegexp("incoming_(.+)")
 	if err != nil {

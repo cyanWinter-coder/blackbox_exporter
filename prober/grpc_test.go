@@ -20,7 +20,10 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +34,7 @@ import (
 	"github.com/prometheus/common/promslog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
@@ -647,4 +651,89 @@ func TestGRPCAbsentFailedTLS(t *testing.T) {
 	}
 
 	checkAbsentMetrics(absentMetrics, mfs, t)
+}
+
+func TestGRPCLegacyProtocolNegotiation(t *testing.T) {
+	// A plain HTTP/1.1 server answers the gRPC dial with a legacy protocol
+	// exchange: the probe must roll back to the last complete commit and
+	// fail with the UNAVAILABLE status code.
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s.Close()
+
+	target := strings.TrimPrefix(s.URL, "http://")
+
+	testCTX, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	registry := prometheus.NewRegistry()
+
+	result := ProbeGRPC(testCTX, target,
+		config.Module{
+			Timeout: time.Second, GRPC: config.GRPCProbe{
+				PreferredIPProtocol: "ip4",
+				IPProtocolFallback:  false,
+			},
+		}, registry, promslog.NewNopLogger())
+
+	if result {
+		t.Fatalf("GRPC probe succeeded against a legacy HTTP server, should have failed")
+	}
+
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expectedResults := map[string]float64{
+		"probe_grpc_ssl":         0,
+		"probe_grpc_status_code": 14, // UNAVAILABLE
+	}
+
+	checkRegistryResults(expectedResults, mfs, t)
+}
+
+func TestGRPCCanceledBeforeDial(t *testing.T) {
+	registry := prometheus.NewRegistry()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result := ProbeGRPC(ctx, "localhost:0",
+		config.Module{
+			Timeout: time.Second, GRPC: config.GRPCProbe{
+				IPProtocolFallback: false,
+			},
+		}, registry, promslog.NewNopLogger())
+
+	if result {
+		t.Fatalf("GRPC probe succeeded despite cancellation")
+	}
+}
+
+func TestGRPCHealthCheckClientCloseIdempotent(t *testing.T) {
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("Error listening on socket: %s", err)
+	}
+	defer ln.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Error retrieving port for socket: %s", err)
+	}
+
+	conn, err := grpc.NewClient("localhost:"+port, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("Error creating client: %s", err)
+	}
+
+	client := &gRPCHealthCheckClient{client: grpc_health_v1.NewHealthClient(conn), conn: conn}
+	if err := client.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	// Close must be repeatable: same (nil) error, no panic, no double close.
+	if err := client.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
 }

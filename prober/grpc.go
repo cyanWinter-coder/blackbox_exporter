@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -40,8 +41,10 @@ type GRPCHealthCheck interface {
 }
 
 type gRPCHealthCheckClient struct {
-	client grpc_health_v1.HealthClient
-	conn   *grpc.ClientConn
+	client    grpc_health_v1.HealthClient
+	conn      *grpc.ClientConn
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func NewGrpcHealthCheckClient(conn *grpc.ClientConn) GRPCHealthCheck {
@@ -51,8 +54,13 @@ func NewGrpcHealthCheckClient(conn *grpc.ClientConn) GRPCHealthCheck {
 	return client
 }
 
+// Close shuts the underlying connection down. It is idempotent: replaying
+// it neither returns a new error nor closes the connection a second time.
 func (c *gRPCHealthCheckClient) Close() error {
-	return c.conn.Close()
+	c.closeOnce.Do(func() {
+		c.closeErr = c.conn.Close()
+	})
+	return c.closeErr
 }
 
 func (c *gRPCHealthCheckClient) Check(ctx context.Context, service string, md metadata.MD) (bool, codes.Code, *peer.Peer, string, error) {
@@ -184,6 +192,19 @@ func ProbeGRPC(ctx context.Context, target string, module config.Module, registr
 		}
 	}
 
+	// The dial -> protocol check -> response pipeline below stages its
+	// outcome in a transaction and publishes it with a single atomic
+	// commit, so no intermediate state becomes visible.
+	coord := newProbeCoordinator(logger)
+	txn := coord.begin(ctx)
+	if txn == nil {
+		logger.Error("Probe canceled before dial", "err", ctx.Err())
+		return false
+	}
+	// txn is reassigned on rollback; evaluate it when the deferred call
+	// runs so the final transaction's handles are always released.
+	defer func() { _ = txn.Close() }()
+
 	conn, err := grpc.NewClient(target, opts...)
 	if err != nil {
 		logger.Error("did not connect", "err", err)
@@ -191,31 +212,56 @@ func ProbeGRPC(ctx context.Context, target string, module config.Module, registr
 	}
 
 	client := NewGrpcHealthCheckClient(conn)
-	defer conn.Close()
+	txn.Track(conn)
+
+	if err := ctx.Err(); err != nil {
+		// Canceled after the dial: do not dispatch the health check.
+		coord.Cancel()
+		txn.Rollback("probe canceled before dispatch", "err", err)
+		return false
+	}
+
 	ok, statusCode, serverPeer, servingStatus, err := client.Check(ctx, module.GRPC.Service, md)
-	durationGaugeVec.WithLabelValues("check").Add(time.Since(checkStart).Seconds())
+	checkDuration := time.Since(checkStart).Seconds()
 
-	for servingStatusName := range grpc_health_v1.HealthCheckResponse_ServingStatus_value {
-		healthCheckResponseGaugeVec.WithLabelValues(servingStatusName).Set(float64(0))
-	}
-	if servingStatus != "" {
-		healthCheckResponseGaugeVec.WithLabelValues(servingStatus).Set(float64(1))
-	}
-
-	if serverPeer != nil {
-		tlsInfo, tlsOk := serverPeer.AuthInfo.(credentials.TLSInfo)
-		if tlsOk {
-			registry.MustRegister(probeSSLEarliestCertExpiryGauge, probeTLSVersion, probeSSLLastInformation)
-			isSSLGauge.Set(float64(1))
-			probeSSLEarliestCertExpiryGauge.Set(float64(getEarliestCertExpiry(&tlsInfo.State).Unix()))
-			probeTLSVersion.WithLabelValues(getTLSVersion(&tlsInfo.State)).Set(1)
-			probeSSLLastInformation.WithLabelValues(getFingerprint(&tlsInfo.State), getSubject(&tlsInfo.State), getIssuer(&tlsInfo.State), getDNSNames(&tlsInfo.State), getSerialNumber(&tlsInfo.State)).Set(1)
-			checkCRL(ctx, &tlsInfo.State, module.GRPC.CheckRevoked, nil, registry, logger)
-		} else {
-			isSSLGauge.Set(float64(0))
+	if err != nil && isLegacyProtocolError(err) {
+		// The peer answered with a legacy (non-gRPC) protocol exchange.
+		// Roll back to the last complete commit, keep the diagnostics,
+		// and let the failure verdict be published by a fresh
+		// transaction; the rolled-back sequence can only be discarded.
+		txn.Rollback("legacy protocol negotiation", "status_code", int(statusCode), "err", err)
+		txn = coord.begin(ctx)
+		if txn == nil {
+			logger.Error("Probe canceled during legacy protocol rollback", "err", ctx.Err())
+			return false
 		}
 	}
-	statusCodeGauge.Set(float64(statusCode))
+
+	txn.Commit(func() {
+		durationGaugeVec.WithLabelValues("check").Add(checkDuration)
+
+		for servingStatusName := range grpc_health_v1.HealthCheckResponse_ServingStatus_value {
+			healthCheckResponseGaugeVec.WithLabelValues(servingStatusName).Set(float64(0))
+		}
+		if servingStatus != "" {
+			healthCheckResponseGaugeVec.WithLabelValues(servingStatus).Set(float64(1))
+		}
+
+		if serverPeer != nil {
+			tlsInfo, tlsOk := serverPeer.AuthInfo.(credentials.TLSInfo)
+			if tlsOk {
+				registry.MustRegister(probeSSLEarliestCertExpiryGauge, probeTLSVersion, probeSSLLastInformation)
+				isSSLGauge.Set(float64(1))
+				probeSSLEarliestCertExpiryGauge.Set(float64(getEarliestCertExpiry(&tlsInfo.State).Unix()))
+				probeTLSVersion.WithLabelValues(getTLSVersion(&tlsInfo.State)).Set(1)
+				probeSSLLastInformation.WithLabelValues(getFingerprint(&tlsInfo.State), getSubject(&tlsInfo.State), getIssuer(&tlsInfo.State), getDNSNames(&tlsInfo.State), getSerialNumber(&tlsInfo.State)).Set(1)
+				checkCRL(ctx, &tlsInfo.State, module.GRPC.CheckRevoked, nil, registry, logger)
+			} else {
+				isSSLGauge.Set(float64(0))
+			}
+		}
+		statusCodeGauge.Set(float64(statusCode))
+	})
 
 	if !ok || err != nil {
 		logger.Error("can't connect grpc server:", "err", err)

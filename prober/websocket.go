@@ -16,6 +16,7 @@ package prober
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -81,8 +82,10 @@ func ProbeWebsocket(ctx context.Context, target string, module config.Module, re
 		tlsConfig.ServerName = targetURL.Hostname()
 	}
 
-	// shared variable to capture connect duration from the closure
+	// shared variables to capture connect duration from the closure; they
+	// are staged and published by the transaction commit below.
 	var connectDuration float64
+	var connectRecorded bool
 	dialer := websocket.Dialer{
 		TLSClientConfig: tlsConfig,
 		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -95,11 +98,24 @@ func ProbeWebsocket(ctx context.Context, target string, module config.Module, re
 			conn, err := (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			if err == nil {
 				connectDuration = time.Since(start).Seconds()
-				durationGaugeVec.WithLabelValues("connect").Add(connectDuration)
+				connectRecorded = true
 			}
 			return conn, err
 		},
 	}
+
+	// The dial -> protocol check (upgrade handshake) -> response pipeline
+	// below stages its outcome in a transaction and publishes it with a
+	// single atomic commit, so no intermediate state becomes visible.
+	coord := newProbeCoordinator(logger)
+	txn := coord.begin(ctx)
+	if txn == nil {
+		logger.Error("Probe canceled before dial", "err", ctx.Err())
+		return false
+	}
+	// txn is reassigned on rollback; evaluate it when the deferred call
+	// runs so the final transaction's handles are always released.
+	defer func() { _ = txn.Close() }()
 
 	dialStart := time.Now()
 	// connect phase is handled in NetDialContext, but the DialContext here also does the handshake (TLS + HTTP Upgrade).
@@ -111,32 +127,73 @@ func ProbeWebsocket(ctx context.Context, target string, module config.Module, re
 	if processingDuration < 0 {
 		processingDuration = 0
 	}
-	durationGaugeVec.WithLabelValues("processing").Add(processingDuration)
 
-	if resp != nil {
-		httpStatusCode.Set(float64(resp.StatusCode))
-	}
 	if err != nil {
-		logger.Error("Error dialing websocket", "err", err)
-		return false
-	}
-	defer connection.Close()
-
-	isConnected.Set(1)
-
-	if len(module.Websocket.QueryResponse) > 0 {
-		transferStart := time.Now()
-		for _, qr := range module.Websocket.QueryResponse {
-			if !matchQueryResponse(qr, connection, logger) {
-				probeFailedDueToRegex.Set(1)
-				durationGaugeVec.WithLabelValues("transfer").Add(time.Since(transferStart).Seconds())
+		if resp != nil && errors.Is(err, websocket.ErrBadHandshake) {
+			// The server answered the upgrade request with a legacy
+			// plain-HTTP response. Roll back to the last complete commit,
+			// keep the diagnostics, and let the failure verdict be
+			// published by a fresh transaction; the rolled-back sequence
+			// can only be discarded.
+			txn.Rollback("legacy protocol negotiation",
+				"status_code", resp.StatusCode, "status", resp.Status, "err", err)
+			txn = coord.begin(ctx)
+			if txn == nil {
+				logger.Error("Probe canceled during legacy protocol rollback", "err", ctx.Err())
 				return false
 			}
 		}
-		probeFailedDueToRegex.Set(0)
-		durationGaugeVec.WithLabelValues("transfer").Add(time.Since(transferStart).Seconds())
+		txn.Commit(func() {
+			if connectRecorded {
+				durationGaugeVec.WithLabelValues("connect").Add(connectDuration)
+			}
+			durationGaugeVec.WithLabelValues("processing").Add(processingDuration)
+			if resp != nil {
+				httpStatusCode.Set(float64(resp.StatusCode))
+			}
+		})
+		logger.Error("Error dialing websocket", "err", err)
+		return false
 	}
-	return true
+	txn.Track(connection)
+
+	// Response phase: dispatch the configured query/response pairs. After
+	// cancellation no further work is dispatched.
+	failedDueToRegex := false
+	transferStart := time.Now()
+	for _, qr := range module.Websocket.QueryResponse {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			coord.Cancel()
+			txn.Rollback("probe canceled during query/response", "err", ctxErr)
+			return false
+		}
+		if !matchQueryResponse(qr, connection, logger) {
+			failedDueToRegex = true
+			break
+		}
+	}
+	transferDuration := time.Since(transferStart).Seconds()
+
+	txn.Commit(func() {
+		if connectRecorded {
+			durationGaugeVec.WithLabelValues("connect").Add(connectDuration)
+		}
+		durationGaugeVec.WithLabelValues("processing").Add(processingDuration)
+		if resp != nil {
+			httpStatusCode.Set(float64(resp.StatusCode))
+		}
+		isConnected.Set(1)
+		if len(module.Websocket.QueryResponse) > 0 {
+			durationGaugeVec.WithLabelValues("transfer").Add(transferDuration)
+			if failedDueToRegex {
+				probeFailedDueToRegex.Set(1)
+			} else {
+				probeFailedDueToRegex.Set(0)
+			}
+		}
+	})
+
+	return !failedDueToRegex
 }
 
 func matchQueryResponse(qr config.QueryResponse, conn *websocket.Conn, logger *slog.Logger) bool {
