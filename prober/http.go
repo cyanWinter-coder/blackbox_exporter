@@ -183,6 +183,10 @@ type transport struct {
 	mu      sync.Mutex
 	traces  []*roundTripTrace
 	current *roundTripTrace
+	// closed is the terminal state, shared by normal completion and
+	// cancellation: once set, no new roundtrip starts and late trace
+	// events are dropped.
+	closed bool
 }
 
 func newTransport(rt, noServerName http.RoundTripper, logger *slog.Logger) *transport {
@@ -201,17 +205,31 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme == "https" {
 		trace.tls = true
 	}
+
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil, errors.New("http probe transport is closed")
+	}
+	// Starting a new hop means the previous one is over: the client received
+	// its response and decided to follow a redirect. Terminate its trace so
+	// every request -> redirect -> response segment has a start and an end.
+	if t.current != nil && t.current.end.IsZero() {
+		t.current.end = time.Now()
+	}
 	t.current = trace
 	t.traces = append(t.traces, trace)
 
 	if t.firstHost == "" {
 		t.firstHost = req.URL.Host
 	}
+	firstHost := t.firstHost
+	t.mu.Unlock()
 
-	if t.firstHost != req.URL.Host {
+	if firstHost != req.URL.Host {
 		// This is a redirect to something other than the initial host,
 		// so TLS ServerName should not be set.
-		t.logger.Debug("Address does not match first address, not sending TLS ServerName", "first", t.firstHost, "address", req.URL.Host)
+		t.logger.Debug("Address does not match first address, not sending TLS ServerName", "first", firstHost, "address", req.URL.Host)
 		// For HTTP/3, NoServerNameTransport might be nil as we don't create a serverless transport
 		if t.NoServerNameTransport != nil {
 			return t.NoServerNameTransport.RoundTrip(req)
@@ -223,57 +241,105 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.Transport.RoundTrip(req)
 }
 
+// endCurrent terminates the in-flight roundtrip trace, if any. It is a no-op
+// when the current hop already ended, so the normal response path and the
+// terminal failure path (timeout, cancellation, redirect loop) can both call
+// it without clobbering each other's timestamps.
+func (t *transport) endCurrent() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.current != nil && t.current.end.IsZero() {
+		t.current.end = time.Now()
+	}
+}
+
+// close puts the transport into its terminal state: the in-flight hop is
+// terminated, no further roundtrip is accepted and late trace events are
+// dropped. It is idempotent.
+func (t *transport) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	if t.current != nil && t.current.end.IsZero() {
+		t.current.end = time.Now()
+	}
+}
+
+// inFlight returns the trace of the in-flight roundtrip, or nil when the
+// transport already reached its terminal state — late events that arrive
+// after close (e.g. from connection teardown on cancellation) are dropped
+// instead of mutating a finished trace. Callers must hold t.mu.
+func (t *transport) inFlight() *roundTripTrace {
+	if t.closed {
+		return nil
+	}
+	return t.current
+}
+
 func (t *transport) DNSStart(_ httptrace.DNSStartInfo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.start = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.start = time.Now()
+	}
 }
 
 func (t *transport) DNSDone(_ httptrace.DNSDoneInfo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.dnsDone = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.dnsDone = time.Now()
+	}
 }
 
 func (t *transport) ConnectStart(_, _ string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	ts := t.current
 	// No DNS resolution because we connected to IP directly.
-	if ts.dnsDone.IsZero() {
-		ts.start = time.Now()
-		ts.dnsDone = ts.start
+	if trace := t.inFlight(); trace != nil && trace.dnsDone.IsZero() {
+		trace.start = time.Now()
+		trace.dnsDone = trace.start
 	}
 }
 
 func (t *transport) ConnectDone(_, _ string, _ error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.connectDone = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.connectDone = time.Now()
+	}
 }
 
 func (t *transport) GotConn(_ httptrace.GotConnInfo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.gotConn = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.gotConn = time.Now()
+	}
 }
 
 func (t *transport) GotFirstResponseByte() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.responseStart = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.responseStart = time.Now()
+	}
 }
 
 func (t *transport) TLSHandshakeStart() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.tlsStart = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.tlsStart = time.Now()
+	}
 }
 
 func (t *transport) TLSHandshakeDone(_ tls.ConnectionState, _ error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.current.tlsDone = time.Now()
+	if trace := t.inFlight(); trace != nil {
+		trace.tlsDone = time.Now()
+	}
 }
 
 // byteCounter implements an io.ReadCloser that keeps track of the total
@@ -485,6 +551,12 @@ func ProbeHTTP(ctx context.Context, target string, module config.Module, registr
 
 	client.Transport = tt
 
+	// Completion and cancellation share the same terminal state: once the
+	// probe is over, no hop may keep recording traces or holding connections.
+	defer tt.close()
+	defer closeIdleConnections(tt.Transport)
+	defer closeIdleConnections(tt.NoServerNameTransport)
+
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		logger.Info("Received redirect", "location", r.Response.Header.Get("Location"))
 		redirects = len(via)
@@ -594,8 +666,22 @@ func ProbeHTTP(ctx context.Context, target string, module config.Module, registr
 	if resp == nil {
 		resp = &http.Response{}
 		if err != nil {
-			logger.Error("Error for HTTP request", "err", err)
+			// Classify the terminal failure explicitly: a probe that ran
+			// out of time is not the same as one the caller aborted, and
+			// neither should look like a generic request error.
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				logger.Error("HTTP request timed out", "err", err, "redirects", redirects)
+			case errors.Is(err, context.Canceled):
+				logger.Error("HTTP request canceled by the caller", "err", err, "redirects", redirects)
+			default:
+				logger.Error("Error for HTTP request", "err", err)
+			}
 		}
+		// The chain ended without a final response (timeout, cancellation,
+		// or a redirect target that never answered): terminate the
+		// in-flight hop so its trace segment is complete.
+		tt.endCurrent()
 	} else {
 		requestErrored := (err != nil)
 
@@ -694,7 +780,7 @@ func ProbeHTTP(ctx context.Context, target string, module config.Module, registr
 		}
 
 		// At this point body is fully read and we can write end time.
-		tt.current.end = time.Now()
+		tt.endCurrent()
 
 		// Check if there is a Last-Modified HTTP response header.
 		if t, err := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil {
@@ -786,6 +872,15 @@ func ProbeHTTP(ctx context.Context, target string, module config.Module, registr
 	bodyUncompressedLengthGauge.Set(float64(respBodyBytes))
 	redirectsGauge.Set(float64(redirects))
 	return
+}
+
+// closeIdleConnections releases any connections rt is still holding. It
+// accepts a nil RoundTripper, which happens for HTTP/3 probes that have no
+// serverless fallback transport.
+func closeIdleConnections(rt http.RoundTripper) {
+	if c, ok := rt.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 func getDecompressionReader(algorithm string, origBody io.ReadCloser) (io.ReadCloser, error) {

@@ -71,7 +71,10 @@ func Handler(w http.ResponseWriter, r *http.Request, c *config.Config, logger *s
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutSeconds*float64(time.Second)))
+	// Keep the client's request context: its cancellation means the caller
+	// went away, as opposed to the probe timing out on its own deadline.
+	reqCtx := r.Context()
+	ctx, cancel := context.WithTimeout(reqCtx, time.Duration(timeoutSeconds*float64(time.Second)))
 	defer cancel()
 	r = r.WithContext(ctx)
 
@@ -134,6 +137,10 @@ func Handler(w http.ResponseWriter, r *http.Request, c *config.Config, logger *s
 	registry.MustRegister(probeSuccessGauge)
 	registry.MustRegister(probeDurationGauge)
 	registry.MustRegister(probeTimeoutGauge)
+	// Reserve the history entry up front so the probe's outcome is committed
+	// against a stable slot: the decision made by the prober and the result
+	// recorded in the history cannot diverge.
+	resultID := rh.Reserve()
 	success := prober(ctx, target, module, registry, slLogger)
 	duration := time.Since(start).Seconds()
 	probeDurationGauge.Set(duration)
@@ -146,7 +153,15 @@ func Handler(w http.ResponseWriter, r *http.Request, c *config.Config, logger *s
 	}
 
 	debugOutput := DebugOutput(&module, sl.buffer, registry)
-	rh.Add(moduleName, target, debugOutput, success)
+	// If the client went away, nobody will consume the result; recording it
+	// would only evict history that is still readable. Commit exactly once
+	// otherwise: Commit is idempotent and drops results whose retention
+	// window has already expired.
+	if errors.Is(reqCtx.Err(), context.Canceled) {
+		slLogger.Debug("Scrape canceled by the client, result not recorded in history")
+	} else {
+		rh.Commit(resultID, moduleName, target, debugOutput, success)
+	}
 
 	if debug {
 		w.Header().Set("Content-Type", "text/plain")

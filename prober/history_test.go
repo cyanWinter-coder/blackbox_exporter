@@ -161,6 +161,98 @@ func TestHistoryGetByTarget(t *testing.T) {
 	}
 }
 
+func TestHistoryCommitIsIdempotent(t *testing.T) {
+	history := &ResultHistory{MaxResults: 2}
+
+	id := history.Reserve()
+	if !history.Commit(id, "module", "target", "result", true) {
+		t.Fatal("First commit of a reserved ID was not recorded")
+	}
+	if history.Commit(id, "module", "target", "duplicate", false) {
+		t.Fatal("Repeated commit of the same ID was recorded")
+	}
+
+	savedResults := history.List()
+	if len(savedResults) != 1 {
+		t.Fatalf("Expected exactly 1 result after repeated commits, got %d", len(savedResults))
+	}
+	if savedResults[0].DebugOutput != "result" {
+		t.Errorf("Repeated commit overwrote the first result: %s", savedResults[0].DebugOutput)
+	}
+}
+
+func TestHistoryCommitDropsExpiredResults(t *testing.T) {
+	history := &ResultHistory{MaxResults: 2}
+
+	// Reserve an ID, then let both retention windows move past it.
+	id := history.Reserve()
+	for i := range 5 {
+		history.Add("module", "target", fmt.Sprintf("result %d", i), true)
+	}
+
+	if history.Commit(id, "module", "target", "late result", false) {
+		t.Fatal("Late result was committed although its retention window had expired")
+	}
+	for _, r := range history.List() {
+		if r.DebugOutput == "late result" {
+			t.Fatal("Expired late result found in history")
+		}
+	}
+}
+
+func TestHistoryCommitRejectsUnreservedID(t *testing.T) {
+	history := &ResultHistory{MaxResults: 2}
+
+	if history.Commit(42, "module", "target", "result", true) {
+		t.Error("Commit of an unreserved ID was recorded")
+	}
+	if history.Commit(-1, "module", "target", "result", true) {
+		t.Error("Commit of a negative ID was recorded")
+	}
+	if len(history.List()) != 0 {
+		t.Error("Rejected commits left entries in the history")
+	}
+}
+
+func TestHistoryCommitOutOfOrderKeepsOrdering(t *testing.T) {
+	history := &ResultHistory{MaxResults: 5}
+
+	first := history.Reserve()
+	second := history.Reserve()
+	// The second probe finishes before the first one.
+	history.Commit(second, "module", "target", "second", true)
+	history.Commit(first, "module", "target", "first", true)
+
+	savedResults := history.List()
+	if len(savedResults) != 2 {
+		t.Fatalf("Expected 2 results, got %d", len(savedResults))
+	}
+	if savedResults[0].ID != first || savedResults[1].ID != second {
+		t.Errorf("Out-of-order commits corrupted result ordering: got IDs %d, %d", savedResults[0].ID, savedResults[1].ID)
+	}
+}
+
+func TestHistoryListDoesNotShareInternalState(t *testing.T) {
+	history := &ResultHistory{MaxResults: 10}
+	// Give the preserved failures slice spare capacity: appending the recent
+	// results onto it must not write into that shared backing array.
+	history.preservedFailedResults = make([]*Result, 1, 4)
+	history.preservedFailedResults[0] = &Result{ID: 0, DebugOutput: "preserved"}
+	history.results = []*Result{{ID: 1, DebugOutput: "recent"}}
+
+	savedResults := history.List()
+	if len(savedResults) != 2 || savedResults[1].DebugOutput != "recent" {
+		t.Fatalf("List returned unexpected results: %v", savedResults)
+	}
+
+	// A later commit growing preservedFailedResults must not overwrite what
+	// the previous List call returned.
+	history.preservedFailedResults = append(history.preservedFailedResults, &Result{ID: 2, DebugOutput: "new preserved"})
+	if savedResults[1].DebugOutput != "recent" {
+		t.Errorf("Previously listed result was mutated by a later commit: %s", savedResults[1].DebugOutput)
+	}
+}
+
 func TestHistoryGetByTargetAndModule(t *testing.T) {
 	history := &ResultHistory{MaxResults: 3}
 

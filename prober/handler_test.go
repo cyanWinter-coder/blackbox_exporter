@@ -15,6 +15,7 @@ package prober
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -198,6 +199,35 @@ func TestDebugParamKeepsFullTrail(t *testing.T) {
 				t.Errorf("Debug level log in response = %v, want %v. Body: %s\n", got, tc.debugExpected, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestHandlerClientCancellationIsNotRecorded(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer ts.Close()
+
+	rh := &ResultHistory{MaxResults: 1}
+
+	// The client is already gone when the handler runs: the scrape result
+	// has no consumer and must not evict readable history.
+	req := httptest.NewRequest(http.MethodGet, "/probe?target="+ts.URL, nil)
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	req = req.WithContext(ctx)
+	w := httptest.NewRecorder()
+	Handler(w, req, c, promslog.NewNopLogger(), rh, 0.5, nil, nil, &promslog.Config{})
+
+	if got := len(rh.List()); got != 0 {
+		t.Errorf("Canceled scrape recorded %d history entries, want 0", got)
+	}
+
+	// A normal scrape against the same history still records its result.
+	req = httptest.NewRequest(http.MethodGet, "/probe?target="+ts.URL, nil)
+	w = httptest.NewRecorder()
+	Handler(w, req, c, promslog.NewNopLogger(), rh, 0.5, nil, nil, &promslog.Config{})
+
+	if got := len(rh.List()); got != 1 {
+		t.Errorf("Normal scrape recorded %d history entries, want 1", got)
 	}
 }
 

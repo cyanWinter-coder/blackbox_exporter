@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -761,6 +762,148 @@ func TestRedirectionLimit(t *testing.T) {
 		"probe_http_status_code": http.StatusFound, // final code should be Found
 	}
 	checkRegistryResults(expectedResults, mfs, t)
+}
+
+// TestRedirectChainTimeout verifies that a probe timing out in the middle of
+// a redirect chain terminates promptly, is classified as a failure, and still
+// exposes a complete set of per-phase duration metrics.
+func TestRedirectChainTimeout(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/slow", http.StatusFound)
+			return
+		}
+		// The redirect target never answers within the probe timeout.
+		time.Sleep(2 * time.Second)
+	}))
+	defer ts.Close()
+
+	registry := prometheus.NewRegistry()
+	testCTX, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	result := ProbeHTTP(testCTX, ts.URL,
+		config.Module{Timeout: time.Second, HTTP: config.HTTPProbe{IPProtocolFallback: true, HTTPClientConfig: pconfig.DefaultHTTPClientConfig}},
+		registry, promslog.NewNopLogger())
+
+	if result {
+		t.Fatalf("Probe succeeded unexpectedly")
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Probe did not terminate on timeout, took %v", elapsed)
+	}
+
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedResults := map[string]float64{
+		// The redirect was received before the timeout, so it is counted,
+		// but no final response arrived to take a status code from.
+		"probe_http_redirects":   1,
+		"probe_http_status_code": 0,
+	}
+	checkRegistryResults(expectedResults, mfs, t)
+
+	expectedMetrics := map[string]map[string]map[string]struct{}{
+		"probe_http_duration_seconds": {
+			"phase": {
+				"connect":    {},
+				"processing": {},
+				"resolve":    {},
+				"transfer":   {},
+				"tls":        {},
+			},
+		},
+	}
+	checkMetrics(expectedMetrics, mfs, t)
+}
+
+// roundTripperFunc adapts a function to http.RoundTripper for transport tests.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestTransportTerminatesEachRedirectHop verifies that every hop of a
+// redirect chain gets its own trace, terminated when the next hop starts.
+func TestTransportTerminatesEachRedirectHop(t *testing.T) {
+	rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusFound, Body: http.NoBody}, nil
+	})
+	tt := newTransport(rt, nil, promslog.NewNopLogger())
+
+	newReq := func() *http.Request {
+		req, err := http.NewRequest("GET", "http://example.com", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	if _, err := tt.RoundTrip(newReq()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.RoundTrip(newReq()); err != nil {
+		t.Fatal(err)
+	}
+
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	if len(tt.traces) != 2 {
+		t.Fatalf("Expected one trace per hop, got %d", len(tt.traces))
+	}
+	if tt.traces[0].end.IsZero() {
+		t.Error("First hop was not terminated when the redirect hop started")
+	}
+	if tt.current != tt.traces[1] {
+		t.Error("Current trace does not point at the in-flight hop")
+	}
+}
+
+// TestTransportCloseIsTerminal verifies that close terminates the in-flight
+// hop, is idempotent, drops late trace events, and rejects new roundtrips.
+func TestTransportCloseIsTerminal(t *testing.T) {
+	rt := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	tt := newTransport(rt, nil, promslog.NewNopLogger())
+
+	req, err := http.NewRequest("GET", "http://example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tt.RoundTrip(req); err != nil {
+		t.Fatal(err)
+	}
+
+	tt.close()
+	tt.mu.Lock()
+	if tt.current == nil || tt.current.end.IsZero() {
+		t.Fatal("In-flight hop was not terminated by close")
+	}
+	end := tt.traces[0].end
+	tt.mu.Unlock()
+
+	// Late events arriving after the terminal state must be dropped.
+	tt.GotConn(httptrace.GotConnInfo{})
+	tt.mu.Lock()
+	if !tt.traces[0].gotConn.IsZero() {
+		t.Error("Late trace event mutated a closed transport")
+	}
+	tt.mu.Unlock()
+
+	// Closing again must keep the first terminal timestamp.
+	tt.close()
+	tt.mu.Lock()
+	if !tt.traces[0].end.Equal(end) {
+		t.Error("close is not idempotent: terminal timestamp changed")
+	}
+	tt.mu.Unlock()
+
+	if _, err := tt.RoundTrip(req); err == nil {
+		t.Error("RoundTrip succeeded on a closed transport")
+	}
 }
 
 func TestPost(t *testing.T) {
