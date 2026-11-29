@@ -15,7 +15,6 @@ package prober
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -61,7 +60,11 @@ func dialTCP(ctx context.Context, target string, module config.Module, registry 
 
 	if !module.TCP.TLS {
 		logger.Debug("Dialing TCP without TLS")
-		return dialer.DialContext(ctx, dialProtocol, dialTarget)
+		conn, err := dialer.DialContext(ctx, dialProtocol, dialTarget)
+		if err != nil {
+			return nil, classifyDialError(err)
+		}
+		return conn, nil
 	}
 	tlsConfig, err := pconfig.NewTLSConfig(&module.TCP.TLSConfig)
 	if err != nil {
@@ -79,21 +82,24 @@ func dialTCP(ctx context.Context, target string, module config.Module, registry 
 		// via tlsConfig to enable hostname verification.
 		tlsConfig.ServerName = targetAddress
 	}
-	timeoutDeadline, _ := ctx.Deadline()
-	dialer.Deadline = timeoutDeadline
 
 	logger.Debug("Dialing TCP with TLS")
-	return tls.DialWithDialer(dialer, dialProtocol, dialTarget, tlsConfig)
+	return dialTLS(ctx, dialer, dialProtocol, dialTarget, tlsConfig)
 }
 
 func ProbeTCP(ctx context.Context, target string, module config.Module, registry *prometheus.Registry, logger *slog.Logger) bool {
 	conn, err := dialTCP(ctx, target, module, registry, logger)
 	if err != nil {
-		logger.Error("Error dialing TCP", "err", err)
+		logger.Error("Error dialing TCP", "err", err, "reason", failureReason(err))
 		return false
 	}
+	// The watch closes the socket as soon as ctx is cancelled, so cancellation
+	// unblocks a pending read or write instead of leaving the connection open
+	// until its deadline. Stop the watch before closing the connection.
+	stopWatch := watchContext(ctx, conn)
 	defer conn.Close()
+	defer stopWatch()
 	logger.Debug("Successfully dialed")
 
-	return probeQueryResponses(ctx, target, conn, module, "tcp", registry, logger)
+	return probeConnected(ctx, target, conn, module, "tcp", registry, logger)
 }

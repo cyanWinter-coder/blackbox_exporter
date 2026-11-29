@@ -44,10 +44,43 @@ var Probers = map[string]ProbeFn{
 	"websocket": ProbeWebsocket,
 }
 
+// HandlerOption customises a Handler invocation without changing the
+// long-standing Handler signature.
+type HandlerOption func(*handlerOptions)
+
+type handlerOptions struct {
+	lifecycle *Lifecycle
+}
+
+// WithLifecycle gates the probe behind l. When the lifecycle is closed, a new
+// probe request is rejected with 503 instead of starting a connection, and an
+// admitted probe keeps the lifecycle from finishing until it returns.
+func WithLifecycle(l *Lifecycle) HandlerOption {
+	return func(o *handlerOptions) {
+		o.lifecycle = l
+	}
+}
+
 func Handler(w http.ResponseWriter, r *http.Request, c *config.Config, logger *slog.Logger, rh *ResultHistory, timeoutOffset float64, params url.Values,
 	moduleUnknownCounter prometheus.Counter,
 	promslogConfig *promslog.Config,
+	opts ...HandlerOption,
 ) {
+	var handlerOpts handlerOptions
+	for _, opt := range opts {
+		opt(&handlerOpts)
+	}
+	if handlerOpts.lifecycle != nil {
+		release, ok := handlerOpts.lifecycle.Begin()
+		if !ok {
+			// The exporter is shutting down: reject the probe rather than
+			// starting a connection that would outlive the drain.
+			http.Error(w, "Exporter is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		defer release()
+	}
+
 	if params == nil {
 		params = r.URL.Query()
 	}

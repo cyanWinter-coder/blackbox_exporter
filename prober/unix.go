@@ -15,7 +15,6 @@ package prober
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -37,7 +36,6 @@ func dialUnix(ctx context.Context, target string, module config.Module, _ *prome
 	if !module.Unix.TLS {
 		logger.Debug("Dialing unix without TLS")
 		conn, err = dialer.DialContext(ctx, "unix", target)
-
 	} else {
 		tlsConfig, tlsErr := pconfig.NewTLSConfig(&module.Unix.TLSConfig)
 		if tlsErr != nil {
@@ -45,15 +43,12 @@ func dialUnix(ctx context.Context, target string, module config.Module, _ *prome
 			return nil, tlsErr
 		}
 
-		timeoutDeadline, _ := ctx.Deadline()
-		dialer.Deadline = timeoutDeadline
-
 		logger.Debug("Dialing unix with TLS")
-		conn, err = tls.DialWithDialer(dialer, "unix", target, tlsConfig)
+		conn, err = dialTLS(ctx, dialer, "unix", target, tlsConfig)
 	}
 
 	if err != nil {
-		// specifally check for permission errors for a better error message
+		// Specifically check for permission errors for a better error message.
 		if opError, ok := err.(*net.OpError); ok {
 			if sysError, ok := opError.Err.(*os.SyscallError); ok && (sysError.Err == syscall.EACCES || sysError.Err == syscall.EPERM) {
 				err = fmt.Errorf("permission denied connecting to unix socket %s: %w", target, err)
@@ -69,11 +64,16 @@ func dialUnix(ctx context.Context, target string, module config.Module, _ *prome
 func ProbeUnix(ctx context.Context, target string, module config.Module, registry *prometheus.Registry, logger *slog.Logger) bool {
 	conn, err := dialUnix(ctx, target, module, registry, logger)
 	if err != nil {
-		logger.Error("Error dialing unix", "err", err)
+		logger.Error("Error dialing unix", "err", err, "reason", failureReason(err))
 		return false
 	}
+	// The watch closes the socket as soon as ctx is cancelled, so cancellation
+	// unblocks a pending read or write instead of leaving the connection open
+	// until its deadline. Stop the watch before closing the connection.
+	stopWatch := watchContext(ctx, conn)
 	defer conn.Close()
+	defer stopWatch()
 	logger.Debug("Successfully dialed")
 
-	return probeQueryResponses(ctx, target, conn, module, "unix", registry, logger)
+	return probeConnected(ctx, target, conn, module, "unix", registry, logger)
 }

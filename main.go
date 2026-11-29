@@ -14,9 +14,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
@@ -48,6 +50,14 @@ import (
 
 var (
 	sc = config.NewSafeConfig(prometheus.DefaultRegisterer)
+
+	// shutdownTimeout bounds how long in-flight requests and probes are
+	// drained on SIGINT or SIGTERM before the process exits.
+	shutdownTimeout = 30 * time.Second
+
+	// probeDrainTimeout bounds the final wait for probe handlers to unwind
+	// after the HTTP server has been closed.
+	probeDrainTimeout = 5 * time.Second
 
 	configFile         = kingpin.Flag("config.file", "Blackbox exporter configuration file.").Default("blackbox.yml").String()
 	timeoutOffset      = kingpin.Flag("timeout-offset", "Offset to subtract from timeout in seconds.").Default("0.5").Float64()
@@ -142,6 +152,7 @@ func run() int {
 
 	hup := make(chan os.Signal, 1)
 	reloadCh := make(chan chan error)
+	probeLifecycle := prober.NewLifecycle()
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
 		for {
@@ -208,7 +219,7 @@ func run() int {
 		sc.Lock()
 		conf := sc.C
 		sc.Unlock()
-		prober.Handler(w, r, conf, logger, rh, *timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig)
+		prober.Handler(w, r, conf, logger, rh, *timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig, prober.WithLifecycle(probeLifecycle))
 	})
 	http.HandleFunc(*routePrefix, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -297,20 +308,56 @@ func run() int {
 
 	go func() {
 		if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
-			logger.Error("Error starting HTTP server", "err", err)
-			close(srvc)
+			// srv.Shutdown below makes ListenAndServe return
+			// http.ErrServerClosed, which is part of a graceful shutdown and
+			// not a failure.
+			if !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("Error starting HTTP server", "err", err)
+				close(srvc)
+			}
 		}
 	}()
 
 	for {
 		select {
-		case <-term:
-			logger.Info("Received SIGTERM, exiting gracefully...")
+		case sig := <-term:
+			logger.Info("Received SIGTERM, exiting gracefully...", "signal", sig.String())
+			// A second signal kills the process instead of waiting for the
+			// drain, so an operator can force the exit.
+			signal.Stop(term)
+			shutdown(srv, probeLifecycle, shutdownTimeout, probeDrainTimeout, logger)
 			return 0
 		case <-srvc:
 			return 1
 		}
 	}
+}
+
+// shutdown drains the exporter: it refuses new probes, stops accepting
+// requests, waits for in-flight requests and probes to finish, and only then
+// closes anything that outlived the drain. It always returns, even when
+// draining does not complete within the timeouts.
+func shutdown(srv *http.Server, lifecycle *prober.Lifecycle, drain, teardown time.Duration, logger *slog.Logger) {
+	// Refusing probes first means a request that is still being accepted
+	// cannot start a new connection during the drain.
+	lifecycle.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), drain)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Warn("Graceful shutdown did not complete, closing remaining connections", "err", err)
+		// Closing the server cancels the remaining request contexts, which
+		// makes their probes unwind and release their connections. Wait
+		// briefly for that teardown so sockets are not abandoned.
+		_ = srv.Close()
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), teardown)
+		if err := lifecycle.Wait(drainCtx); err != nil {
+			logger.Warn("Timed out waiting for in-flight probes to finish", "err", err)
+		}
+		drainCancel()
+		return
+	}
+	logger.Debug("All in-flight probes finished before shutdown")
 }
 
 func startsOrEndsWithQuote(s string) bool {

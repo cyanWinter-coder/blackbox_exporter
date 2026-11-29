@@ -46,6 +46,21 @@ func probeExpectInfo(registry *prometheus.Registry, qr *config.QueryResponse, by
 	metric.WithLabelValues(values...).Set(1)
 }
 
+// probeConnected runs the configured query_response steps on an established
+// connection and returns whether the probe succeeded. A probe cancelled after
+// every step matched is still a failure: its result is incomplete, so it must
+// not be reported as a success.
+func probeConnected(ctx context.Context, target string, conn net.Conn, module config.Module, proberName string, registry *prometheus.Registry, logger *slog.Logger) bool {
+	if !probeQueryResponses(ctx, target, conn, module, proberName, registry, logger) {
+		return false
+	}
+	if err := ctx.Err(); err != nil {
+		logger.Error("Probe canceled", "err", err, "reason", failureReason(err))
+		return false
+	}
+	return true
+}
+
 func probeQueryResponses(ctx context.Context, target string, conn net.Conn, module config.Module, proberName string, registry *prometheus.Registry, logger *slog.Logger) bool {
 	probeSSLEarliestCertExpiry := prometheus.NewGauge(sslEarliestCertExpiryGaugeOpts)
 	probeSSLLastChainExpiryTimestampSeconds := prometheus.NewGauge(sslChainExpiryInTimeStampGaugeOpts)
@@ -116,8 +131,10 @@ func probeQueryResponses(ctx context.Context, target string, conn net.Conn, modu
 		send := qr.Send
 		if qr.Expect.Regexp != nil {
 			var match []int
+			linesRead := 0
 			// Read lines until one of them matches the configured regexp.
 			for scanner.Scan() {
+				linesRead++
 				logger.Debug("Read line", "line", scanner.Text())
 				match = qr.Expect.FindSubmatchIndex(scanner.Bytes())
 				if match != nil {
@@ -125,12 +142,21 @@ func probeQueryResponses(ctx context.Context, target string, conn net.Conn, modu
 					break
 				}
 			}
-			if scanner.Err() != nil {
-				logger.Error("Error reading from connection", "err", scanner.Err().Error())
+			if err := scanner.Err(); err != nil {
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				}
+				logger.Error("Error reading from connection", "err", err, "reason", failureReason(err))
 				return false
 			}
 			if match == nil {
 				probeFailedDueToRegex.Set(1)
+				if linesRead == 0 {
+					// The peer closed the connection without sending a single
+					// line, so this is a disconnect rather than a mismatch.
+					logger.Error("Error reading from connection", "err", errPeerClosed, "reason", failureReason(errPeerClosed), "regexp", qr.Expect.Regexp)
+					return false
+				}
 				logger.Error("Regexp did not match", "regexp", qr.Expect.Regexp, "line", scanner.Text())
 				return false
 			}
@@ -147,7 +173,7 @@ func probeQueryResponses(ctx context.Context, target string, conn net.Conn, modu
 			data := make([]byte, len(expectBytes))
 			n, err := conn.Read(data)
 			if err != nil {
-				logger.Error("Error reading from connection", "err", err)
+				logger.Error("Error reading from connection", "err", err, "reason", failureReason(err))
 				return false
 			}
 
@@ -169,12 +195,14 @@ func probeQueryResponses(ctx context.Context, target string, conn net.Conn, modu
 		if send != "" {
 			logger.Debug("Sending line", "line", send)
 			if _, err := fmt.Fprintf(conn, "%s\n", send); err != nil {
-				logger.Error("Failed to send", "err", err)
+				logger.Error("Failed to send", "err", err, "reason", failureReason(err))
 				return false
 			}
 		}
 		if qr.StartTLS {
-			// Upgrade TCP connection to TLS.
+			// Upgrade TCP connection to TLS. The handshake runs under the
+			// probe context, so the shared deadline covers it and a
+			// cancellation closes the underlying connection immediately.
 			tlsUpgradeConfig, err := pconfig.NewTLSConfig(tlsConfig)
 			if err != nil {
 				logger.Error("Failed to create TLS configuration", "err", err)
@@ -187,13 +215,19 @@ func probeQueryResponses(ctx context.Context, target string, conn net.Conn, modu
 			}
 
 			tlsConn := tls.Client(conn, tlsUpgradeConfig)
-			defer tlsConn.Close()
-
-			// Initiate TLS handshake (required here to get TLS state).
-			if err := tlsConn.Handshake(); err != nil {
-				logger.Error("TLS Handshake (client) failed", "err", err)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				err = classifyTLSError(ctx, err)
+				logger.Error("TLS Handshake (client) failed", "err", err, "reason", failureReason(err))
+				// HandshakeContext only closes the connection on cancellation.
+				// Close it here so a failed upgrade never leaks the socket; the
+				// outer probe still owns and releases the original connection.
+				_ = tlsConn.Close()
 				return false
 			}
+			// Closing the TLS connection sends close_notify and closes the
+			// underlying socket, matching the cleanup the pre-upgrade
+			// connection gets for the rest of the probe.
+			defer tlsConn.Close()
 			logger.Debug("TLS Handshake (client) succeeded.")
 			conn = net.Conn(tlsConn)
 			scanner = bufio.NewScanner(conn)
