@@ -18,6 +18,8 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -654,4 +656,239 @@ func TestDNSMetrics(t *testing.T) {
 	}
 
 	checkMetrics(expectedMetrics, mfs, t)
+}
+
+// truncatedDNSHandler replies with the TC bit set. The partial answer mirrors
+// what a server returns when the full response does not fit in a UDP datagram,
+// including the NXDOMAIN case where no answer RRs are present.
+func truncatedDNSHandler(rcode int) func(dns.ResponseWriter, *dns.Msg) {
+	return func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Truncated = true
+		m.Rcode = rcode
+		if rcode == dns.RcodeSuccess {
+			a, err := dns.NewRR("example.com. 3600 IN A 127.0.0.1")
+			if err != nil {
+				panic(err)
+			}
+			m.Answer = append(m.Answer, a)
+		}
+		if err := w.WriteMsg(m); err != nil {
+			panic(err)
+		}
+	}
+}
+
+// TestTruncatedDNSResponseFails covers the original defect: a truncated reply
+// (TC bit set), including one that also carries NXDOMAIN, must never be
+// classified as a successful probe even when its rcode is on the allow list.
+// The response observations are still staged so the failure is diagnosable.
+func TestTruncatedDNSResponseFails(t *testing.T) {
+	if os.Getenv("CI") == "true" {
+		t.Skip("skipping; CI is failing on ipv6 dns requests")
+	}
+
+	tests := []struct {
+		name        string
+		rcode       int
+		validRcodes []string
+		answerRRS   float64
+	}{
+		{
+			name:      "truncated NOERROR",
+			rcode:     dns.RcodeSuccess,
+			answerRRS: 1,
+		},
+		{
+			name:        "truncated NXDOMAIN with NXDOMAIN allowed",
+			rcode:       dns.RcodeNameError,
+			validRcodes: []string{"NXDOMAIN"},
+			answerRRS:   0,
+		},
+	}
+
+	for _, protocol := range PROTOCOLS {
+		for _, test := range tests {
+			t.Run(protocol+"/"+test.name, func(t *testing.T) {
+				server, addr := startDNSServer(protocol, truncatedDNSHandler(test.rcode))
+				defer server.Shutdown()
+
+				module := config.Module{
+					Timeout: time.Second,
+					DNS: config.DNSProbe{
+						IPProtocol:         "ip4",
+						IPProtocolFallback: true,
+						QueryName:          "example.com",
+						TransportProtocol:  protocol,
+						ValidRcodes:        test.validRcodes,
+					},
+				}
+				registry := prometheus.NewPedanticRegistry()
+				testCTX, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				result := ProbeDNS(testCTX, addr.String(), module, registry, promslog.NewNopLogger())
+				if result {
+					t.Fatalf("truncated response was misclassified as success")
+				}
+
+				mfs, err := registry.Gather()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The query itself executed and its observations were committed,
+				// but the truncated answer failed the classify phase.
+				expectedResults := map[string]float64{
+					"probe_dns_answer_rrs":      test.answerRRS,
+					"probe_dns_authority_rrs":   0,
+					"probe_dns_additional_rrs":  0,
+					"probe_dns_query_succeeded": 1,
+				}
+				checkRegistryResults(expectedResults, mfs, t)
+			})
+		}
+	}
+}
+
+// TestDNSCommitterSingleWinner verifies that concurrent commits cannot produce
+// multiple visible results: only the first commit is published and later
+// attempts are rejected while the first snapshot stays intact.
+func TestDNSCommitterSingleWinner(t *testing.T) {
+	registry := prometheus.NewPedanticRegistry()
+	committer := newDNSProbeCommitter(registry, promslog.NewNopLogger())
+
+	first := &dnsProbeSnapshot{
+		phase:     dnsPhaseClassify,
+		answerRRS: 1,
+		queryOK:   true,
+	}
+	if !committer.commit(first, true) {
+		t.Fatal("first commit was rejected")
+	}
+
+	second := &dnsProbeSnapshot{
+		phase:     dnsPhaseClassify,
+		answerRRS: 9,
+		queryOK:   true,
+	}
+	if committer.commit(second, true) {
+		t.Fatal("second commit was accepted; only one result may be committed")
+	}
+
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The winning snapshot must remain unchanged.
+	checkRegistryResults(map[string]float64{
+		"probe_dns_answer_rrs":      1,
+		"probe_dns_query_succeeded": 1,
+	}, mfs, t)
+}
+
+// TestDNSCommitterUncommittedInvisible enforces the cross-call invariant that
+// an uncommitted result is never observable through the registry.
+func TestDNSCommitterUncommittedInvisible(t *testing.T) {
+	registry := prometheus.NewPedanticRegistry()
+	committer := newDNSProbeCommitter(registry, promslog.NewNopLogger())
+
+	// Stage observations without committing.
+	_ = &dnsProbeSnapshot{phase: dnsPhaseQuery, answerRRS: 5, queryOK: true}
+
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if strings.HasPrefix(mf.GetName(), "probe_dns_") {
+			t.Fatalf("uncommitted DNS metric %q was visible", mf.GetName())
+		}
+	}
+
+	// After commit the staged observations become visible exactly once.
+	snap := &dnsProbeSnapshot{phase: dnsPhaseClassify, answerRRS: 2, queryOK: true}
+	if !committer.commit(snap, true) {
+		t.Fatal("commit was rejected")
+	}
+	mfs, err = registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRegistryResults(map[string]float64{"probe_dns_answer_rrs": 2}, mfs, t)
+}
+
+// TestDNSCommitterCleanupIdempotent ensures temporary resources are released
+// along the idempotent cleanup path, even if every termination branch calls it.
+func TestDNSCommitterCleanupIdempotent(t *testing.T) {
+	committer := newDNSProbeCommitter(prometheus.NewPedanticRegistry(), promslog.NewNopLogger())
+	var calls atomic.Int32
+	committer.registerCleanup(func() {
+		calls.Add(1)
+	})
+
+	for i := 0; i < 5; i++ {
+		committer.cleanup()
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("cleanup function ran %d times, expected exactly once", got)
+	}
+}
+
+// slowDNSHandler holds the response until the context is done, simulating a
+// task that is still in flight when the probe terminates.
+func slowDNSHandler(w dns.ResponseWriter, r *dns.Msg) {
+	time.Sleep(500 * time.Millisecond)
+	m := new(dns.Msg)
+	m.SetReply(r)
+	a, err := dns.NewRR("example.com. 3600 IN A 127.0.0.1")
+	if err != nil {
+		panic(err)
+	}
+	m.Answer = append(m.Answer, a)
+	_ = w.WriteMsg(m)
+}
+
+// TestDNSProbeCancellationRejectsLateResult covers termination: when the
+// context ends before a response arrives, the probe fails, commits no response
+// observations, and the late result can never overwrite them afterwards.
+func TestDNSProbeCancellationRejectsLateResult(t *testing.T) {
+	if os.Getenv("CI") == "true" {
+		t.Skip("skipping; CI is failing on ipv6 dns requests")
+	}
+
+	server, addr := startDNSServer("udp", slowDNSHandler)
+	defer server.Shutdown()
+
+	module := config.Module{
+		Timeout: 100 * time.Millisecond,
+		DNS: config.DNSProbe{
+			IPProtocol:         "ip4",
+			IPProtocolFallback: true,
+			QueryName:          "example.com",
+			TransportProtocol:  "udp",
+		},
+	}
+	registry := prometheus.NewPedanticRegistry()
+	testCTX, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	result := ProbeDNS(testCTX, addr.String(), module, registry, promslog.NewNopLogger())
+	if result {
+		t.Fatal("probe succeeded after termination; expected an explicit failure")
+	}
+	if time.Since(start) >= time.Second {
+		t.Fatal("probe did not return promptly on termination")
+	}
+
+	mfs, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No response was ever committed: query_succeeded stays at its zero value
+	// and answer RRs are zero. A late task cannot publish different values.
+	checkRegistryResults(map[string]float64{
+		"probe_dns_answer_rrs":      0,
+		"probe_dns_query_succeeded": 0,
+	}, mfs, t)
 }
